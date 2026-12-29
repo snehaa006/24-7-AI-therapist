@@ -1,7 +1,8 @@
 // ─────────────────────────────────────────────────────────────────────────────
 // Stand-in for the browser's SpeechRecognition, for browsers where it is missing or blocked
 // (Brave, Firefox, some networks). Listens to the open mic, cuts the audio into phrases at
-// pauses, and has the server's Whisper turn each phrase into text (/api/transcribe).
+// pauses, and has the server turn each phrase into text (/api/transcribe): Whisper, or Gemini
+// when there is no Groq key.
 // It fires the same events, so TurnListener's turn-taking works unchanged, plus:
 //   onspeechstart – the user began a phrase (its words arrive only after it ends)
 //   onnothing     – that phrase had no words in it
@@ -17,18 +18,67 @@ const MIN_LEVEL = 0.012; // quietest level that can count as speech
 export const canRecord =
   typeof window !== 'undefined' && Boolean(navigator.mediaDevices?.getUserMedia && (window.AudioContext || window.webkitAudioContext));
 
+async function retry(task, tries) {
+  for (let i = 1; ; i++) {
+    try {
+      return await task();
+    } catch (e) {
+      if (i >= tries) throw e;
+      await new Promise((r) => setTimeout(r, 700 * i));
+    }
+  }
+}
+
 let available = null;
-/** Does the server have a Groq key? (Asked again next time if the answer was no or didn't arrive.) */
+/** Can the server transcribe? A failed check is tried twice more: the free server may be waking up.
+ * (Asked again next time if the answer was no or didn't arrive.) */
 export function whisperAvailable() {
-  available ??= fetch('/api/transcribe')
-    .then((r) => (r.ok ? r.json() : null))
-    .then((d) => Boolean(d?.available))
+  available ??= retry(async () => {
+    const res = await fetch('/api/transcribe');
+    if (!res.ok) throw new Error(`Status ${res.status}`);
+    const d = await res.json();
+    return Boolean(d.available || d.fallback);
+  }, 3)
     .catch(() => false)
     .then((ok) => {
       if (!ok) available = null;
       return ok;
     });
   return available;
+}
+
+const BLOCK = 2048;
+// Records on the browser's audio thread: a busy page (the orb is heavy on slow devices) would drop pieces of speech.
+const WORKLET = `registerProcessor('phrase-recorder', class extends AudioWorkletProcessor {
+  constructor() { super(); this.buf = new Float32Array(${BLOCK}); this.n = 0; }
+  process([input]) {
+    const ch = input[0];
+    if (ch) for (let i = 0; i < ch.length; i++) {
+      this.buf[this.n++] = ch[i];
+      if (this.n === ${BLOCK}) { this.port.postMessage(this.buf.slice()); this.n = 0; }
+    }
+    return true;
+  }
+});`;
+
+const loaded = new WeakMap(); // AudioContext → its worklet module, loading or loaded
+
+/** A node that hands `onBlock` the mic's samples, BLOCK at a time. */
+async function recorderNode(ctx, onBlock) {
+  try {
+    if (!loaded.has(ctx)) {
+      const url = URL.createObjectURL(new Blob([WORKLET], { type: 'text/javascript' }));
+      loaded.set(ctx, ctx.audioWorklet.addModule(url).finally(() => URL.revokeObjectURL(url)));
+    }
+    await loaded.get(ctx);
+    const node = new AudioWorkletNode(ctx, 'phrase-recorder');
+    node.port.onmessage = (e) => onBlock(e.data);
+    return node;
+  } catch {
+    const node = ctx.createScriptProcessor(BLOCK, 1, 1); // browsers without worklets
+    node.onaudioprocess = (e) => onBlock(new Float32Array(e.inputBuffer.getChannelData(0)));
+    return node;
+  }
 }
 
 /** Float samples at `rate` → 16 kHz mono 16-bit WAV, base64. */
@@ -86,33 +136,28 @@ export class WhisperRecognition {
   abort() {
     this._on = false;
     clearTimeout(this._wait);
-    if (this._proc) this._proc.onaudioprocess = null;
+    this._run = null;
     [this._src, this._proc, this._mute].forEach((n) => n?.disconnect());
     this._src = this._proc = this._mute = null;
   }
 
-  _attach() {
+  async _attach() {
     if (!this._on) return;
     const { ctx, stream } = this.mic();
     if (!stream) {
       this._wait = setTimeout(() => this._attach(), 150);
       return;
     }
-    this._src = ctx.createMediaStreamSource(stream);
-    this._proc = ctx.createScriptProcessor(2048, 1, 1);
-    this._mute = ctx.createGain(); // a processor only runs when connected to the output
-    this._mute.gain.value = 0;
-    this._src.connect(this._proc).connect(this._mute).connect(ctx.destination);
-
-    const blockMs = (2048 / ctx.sampleRate) * 1000;
+    const run = (this._run = {}); // a later start() or abort() replaces it
+    const blockMs = (BLOCK / ctx.sampleRate) * 1000;
     const preroll = Math.ceil(PREROLL_MS / blockMs);
     let blocks = [];
     let talking = false;
     let voiced = 0;
     let quiet = 0;
     let floor = 0.004; // background noise, learned as we go
-    this._proc.onaudioprocess = (e) => {
-      const data = new Float32Array(e.inputBuffer.getChannelData(0));
+    const onBlock = (data) => {
+      if (this._run !== run) return;
       const rms = Math.sqrt(data.reduce((s, x) => s + x * x, 0) / data.length);
       const loud = rms > Math.max(MIN_LEVEL, floor * 3);
       blocks.push(data);
@@ -137,6 +182,14 @@ export class WhisperRecognition {
         blocks = blocks.slice(-preroll);
       }
     };
+
+    const proc = await recorderNode(ctx, onBlock);
+    if (this._run !== run) return;
+    this._proc = proc;
+    this._src = ctx.createMediaStreamSource(stream);
+    this._mute = ctx.createGain(); // the recorder only runs when connected to the output
+    this._mute.gain.value = 0;
+    this._src.connect(proc).connect(this._mute).connect(ctx.destination);
   }
 
   _send(blocks, rate) {
@@ -144,14 +197,16 @@ export class WhisperRecognition {
     this._queue = this._queue.then(async () => {
       if (!this._on) return;
       try {
-        const res = await fetch('/api/transcribe', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ audio, mime: 'audio/wav', lang: this.lang }),
-          signal: AbortSignal.timeout(15000),
-        });
-        if (!res.ok) throw new Error(`Transcription error ${res.status}`);
-        const text = (await res.json()).text?.trim();
+        const text = await retry(async () => {
+          const res = await fetch('/api/transcribe', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ audio, mime: 'audio/wav', lang: this.lang, only_source: true }),
+            signal: AbortSignal.timeout(20000),
+          });
+          if (!res.ok) throw new Error(`Transcription error ${res.status}`);
+          return (await res.json()).text?.trim();
+        }, 2);
         if (!this._on) return;
         if (!text) this.onnothing?.();
         else this.onresult?.({ resultIndex: 0, results: [Object.assign([{ transcript: text }], { isFinal: true })] });

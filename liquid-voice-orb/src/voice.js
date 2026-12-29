@@ -191,7 +191,10 @@ export class TurnListener {
     rec.interimResults = true;
     rec.maxAlternatives = 3;
 
+    let heardAny = false;
     rec.onresult = (e) => {
+      heardAny = true;
+      clearTimeout(this._watchdog);
       let interim = '';
       for (let i = e.resultIndex; i < e.results.length; i++) {
         const r = e.results[i];
@@ -204,7 +207,12 @@ export class TurnListener {
 
     // Whisper only: words arrive after each phrase, so don't end the turn while one is being spoken.
     rec.onspeechstart = () => {
-      if (!useWhisper || this._sentWords >= 0) return;
+      if (!useWhisper) {
+        // It hears speech: words should follow within seconds.
+        if (!heardAny) this._watch(rec, 8000);
+        return;
+      }
+      if (this._sentWords >= 0) return;
       this._gen++;
       this._clearTimers();
       this.onWaiting?.(false);
@@ -218,26 +226,18 @@ export class TurnListener {
       const fatal = {
         'not-allowed': 'Microphone access was blocked. Allow it for this site and start again.',
         'service-not-allowed': NO_SPEECH_SERVICE,
+        'language-not-supported': NO_SPEECH_SERVICE,
         network: NO_SPEECH_SERVICE,
         transcription: "I couldn't turn your speech into text just now. Try again in a moment, or type instead.",
         'audio-capture': 'No microphone was found.',
       }[e.error];
       if (!fatal) return;
-      const fail = () => {
-        this.stop();
-        this.onError?.(fatal);
-      };
-      if (fatal !== NO_SPEECH_SERVICE || !canRecord) return fail();
-      // The browser can't reach its speech service (Brave blocks it, as do some networks): use Whisper if the server has it.
-      rec.onend = null;
-      whisperAvailable().then((ok) => {
-        if (!this._active || this._rec !== rec) return;
-        if (!ok) return fail();
-        useWhisper = true;
-        this._open();
-      });
+      if (fatal === NO_SPEECH_SERVICE) return this._switchToServer(rec);
+      this.stop();
+      this.onError?.(fatal);
     };
 
+    const openedAt = Date.now();
     rec.onend = () => {
       if (!this._active) return;
       // Keep anything heard as an interim result before the recogniser stopped.
@@ -245,15 +245,57 @@ export class TurnListener {
         this._committed += ` ${this._pending}`;
         this._pending = '';
       }
+      // Some browsers never say the service is blocked: it just stops at once, every time.
+      this._quickEnds = heardAny || Date.now() - openedAt > 1500 ? 0 : (this._quickEnds || 0) + 1;
+      if (!useWhisper && this._quickEnds >= 5) return this._switchToServer(rec);
       setTimeout(() => this._active && this._rec === rec && this._open(), 120);
     };
 
     this._rec = rec;
+    clearTimeout(this._watchdog);
+    if (!useWhisper) {
+      rec.onstart = () => clearTimeout(this._watchdog);
+      this._watch(rec, 4000);
+    }
     try {
       rec.start();
     } catch {
       /* already started */
     }
+  }
+
+  /** Some blocked services give no error at all: they never start, or hear speech and return nothing. */
+  _watch(rec, ms) {
+    clearTimeout(this._watchdog);
+    this._watchdog = setTimeout(() => {
+      if (!this._active || this._rec !== rec) return;
+      if (!this.mic?.().stream) this._watch(rec, 1000); // still being asked to allow the mic
+      else this._switchToServer(rec, false);
+    }, ms);
+  }
+
+  /** The browser can't reach its speech service (Brave blocks it, as do some networks): let the server transcribe if it can. */
+  async _switchToServer(rec, certain = true) {
+    const onend = rec.onend;
+    rec.onend = null;
+    const ok = canRecord && (await whisperAvailable());
+    if (!this._active || this._rec !== rec) return;
+    if (!ok && !certain) {
+      rec.onend = onend; // only a suspicion: leave the browser's service listening
+      return;
+    }
+    if (!ok) {
+      this.stop();
+      this.onError?.(NO_SPEECH_SERVICE);
+      return;
+    }
+    useWhisper = true;
+    try {
+      rec.abort();
+    } catch {
+      /* not running */
+    }
+    this._open();
   }
 }
 
