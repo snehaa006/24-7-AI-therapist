@@ -7,6 +7,7 @@ export function installFakes() {
   class FakeRecognition {
     start() {
       window.__rec = this;
+      setTimeout(() => this.onstart?.(), 10); // as Chrome does
     }
     stop() {
       this.abort();

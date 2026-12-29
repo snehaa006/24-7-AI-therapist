@@ -132,7 +132,7 @@ Settings are saved in this browser.
 
 ## Notes
 
-- Speech recognition uses Chrome's built-in service, which sends audio to Google, so it needs internet. Where that service is blocked or missing (Brave, Firefox, some networks), the app uses Groq's Whisper instead if the server has a `GROQ_API_KEY`; otherwise it asks you to open the page in Chrome.
+- Speech recognition uses Chrome's built-in service, which sends audio to Google, so it needs internet. Where that service is blocked or missing (Brave, Firefox, some networks), the app records each phrase and the server transcribes it: with Groq's Whisper if there is a `GROQ_API_KEY`, otherwise with Gemini.
 - On Gemini's free tier, prompts may be used by Google to improve its products. Use test conversations only.
 - Models are set in `server/.env` (`GEMINI_MODEL`, `GEMINI_TURN_MODEL`, `GEMINI_SAFETY_MODEL`, `GEMINI_TTS_MODEL`, `GEMINI_MEMORY_MODEL`, `GEMINI_ACTION_MODEL`, `GEMINI_EXERCISE_MODEL`). Check current model IDs in AI Studio.
 - **Groq or Grok instead of Gemini.** Set `LLM_PROVIDER=groq` with `GROQ_API_KEY` (free tier, no card, very fast: `openai/gpt-oss-120b` for replies and the safety check, `openai/gpt-oss-20b` for the quick checks, reasoning set low with `GROQ_REASONING_EFFORT`), or `LLM_PROVIDER=grok` with `XAI_API_KEY` (xAI, paid; `grok-4.3` with reasoning off). All text calls then go to that service through `server/compat.py`; models are set with `GROQ_MODEL` / `GROQ_FAST_MODEL` or `GROK_MODEL`. Natural voices still use Gemini text-to-speech. Several Groq or xAI keys rotate exactly like Gemini keys (`GROQ_API_KEYS=key1,key2`).
