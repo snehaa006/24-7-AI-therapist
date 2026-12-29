@@ -7,7 +7,7 @@ A voice-first AI companion you can talk to any time. This build covers **steps 1
 3. **Safety.** Every message is screened for crisis signs. A crisis gets a fixed, human-written message (not AI) and an on-screen card with tap-to-call helpline numbers.
 4. **Memory.** At the end of a session, lasting details and patterns are saved. Next time, the AI greets you with something from last time and keeps those details in mind.
 5. **Action and follow-through.** When it fits, the AI suggests one small thing to do (based on what you said and what helped before). Do it now as a guided exercise, set a reminder for later, or say no. Afterwards it asks how it felt and remembers.
-6. **Feedback loop.** Every action has a type (walk, breathing, music…). The app counts how each type went for you and picks the next suggestion's type from that, in code: more of what helped, none of what failed twice. **Memories** shows what helps.
+6. **Feedback loop.** Every action has a type (walk, breathing, music…). The app counts how each type went for you and picks the next suggestion's type from that, in code: more of what helped, none of what failed twice. **Memories** shows what helps.,,,
 
 ```
 liquid-voice-orb/   React + Vite frontend (orb, landing page, voice session)
