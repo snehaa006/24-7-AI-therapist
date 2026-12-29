@@ -118,7 +118,7 @@ function Landing({ onStart, onSettings, onMemories, due, upcoming }) {
         {voiceSupported ? (
           <SwipeToStart label="Start Now" onStart={onStart} />
         ) : (
-          <p className="notice">Voice needs Chrome (desktop or Android). Open this page in Chrome to start a session.</p>
+          <p className="notice">This browser can't use the microphone here. Open this page in Google Chrome to start a session.</p>
         )}
         <p className="fineprint">
           Not a replacement for professional care. In an emergency, contact your local emergency number.

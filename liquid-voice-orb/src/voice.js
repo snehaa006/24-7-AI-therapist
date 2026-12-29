@@ -4,9 +4,14 @@
 // natural Gemini voices served by the backend (/api/speak).
 // ─────────────────────────────────────────────────────────────────────────────
 
+import { WhisperRecognition, canRecord, whisperAvailable } from './whisperRecognition.js';
+
 const SR = typeof window !== 'undefined' && (window.SpeechRecognition || window.webkitSpeechRecognition);
 
-export const voiceSupported = Boolean(SR) && typeof window !== 'undefined' && 'speechSynthesis' in window;
+// True once the browser's own recognition is known to be missing or blocked: phrases go to Whisper instead.
+let useWhisper = !SR;
+
+export const voiceSupported = (Boolean(SR) || canRecord) && typeof window !== 'undefined' && 'speechSynthesis' in window;
 
 /**
  * How long to wait through silence (ms).
@@ -23,6 +28,9 @@ export const PACING = {
 // Endings that almost always mean the person is still forming the sentence.
 const TRAILING =
   /\b(and|but|or|so|because|cause|cuz|like|um+|uh+|erm?|hmm+|then|the|a|an|to|of|for|with|about|my|i|i'm|im|i was|i just|that|which|if|when|while|just|really|actually|maybe|kind of|sort of|you know|i mean|i think|i feel|is|was|are|were)$/i;
+
+const NO_SPEECH_SERVICE =
+  "This browser can't reach its speech-to-text service. Open this page in Google Chrome (without a VPN), or type instead.";
 
 const words = (t) => (t ? t.split(/\s+/).filter(Boolean).length : 0);
 
@@ -59,8 +67,8 @@ export const SPEECH_LANGS = [
  * onResume fires and the same turn continues — nothing they said is lost.
  */
 export class TurnListener {
-  constructor({ onInterim, onTurn, onResume, onWaiting, onError, onPause, isComplete }) {
-    Object.assign(this, { onInterim, onTurn, onResume, onWaiting, onError, onPause, isComplete });
+  constructor({ onInterim, onTurn, onResume, onWaiting, onError, onPause, isComplete, mic }) {
+    Object.assign(this, { onInterim, onTurn, onResume, onWaiting, onError, onPause, isComplete, mic });
     this.lang = '';
     this.pacing = PACING.natural;
     this._rec = null;
@@ -107,6 +115,11 @@ export class TurnListener {
     }
   }
 
+  /** The words already come from Whisper, so the turn needs no second transcription. */
+  get usingWhisper() {
+    return useWhisper;
+  }
+
   _clearTimers() {
     clearTimeout(this._timer);
     clearTimeout(this._maxTimer);
@@ -129,6 +142,10 @@ export class TurnListener {
 
     this.onInterim?.(text);
     this.onWaiting?.(false);
+    this._armTimers(text);
+  }
+
+  _armTimers(text) {
     this._clearTimers();
     const p = this.pacing;
     const trailing = TRAILING.test(text);
@@ -168,7 +185,7 @@ export class TurnListener {
   }
 
   _open() {
-    const rec = new SR();
+    const rec = useWhisper ? new WhisperRecognition(this.mic) : new SR();
     rec.lang = this.lang || navigator.language || 'en-US';
     rec.continuous = true;
     rec.interimResults = true;
@@ -185,18 +202,40 @@ export class TurnListener {
       this._heard();
     };
 
+    // Whisper only: words arrive after each phrase, so don't end the turn while one is being spoken.
+    rec.onspeechstart = () => {
+      if (!useWhisper || this._sentWords >= 0) return;
+      this._gen++;
+      this._clearTimers();
+      this.onWaiting?.(false);
+    };
+    rec.onnothing = () => {
+      if (this._sentWords < 0 && this._text()) this._armTimers(this._text());
+    };
+
     rec.onerror = (e) => {
       if (e.error === 'no-speech' || e.error === 'aborted') return; // onend restarts
       const fatal = {
         'not-allowed': 'Microphone access was blocked. Allow it for this site and start again.',
-        'service-not-allowed': 'Microphone access was blocked. Allow it for this site and start again.',
-        network: 'Speech recognition needs an internet connection (Chrome sends audio to Google to transcribe it).',
+        'service-not-allowed': NO_SPEECH_SERVICE,
+        network: NO_SPEECH_SERVICE,
+        transcription: "I couldn't turn your speech into text just now. Try again in a moment, or type instead.",
         'audio-capture': 'No microphone was found.',
       }[e.error];
-      if (fatal) {
+      if (!fatal) return;
+      const fail = () => {
         this.stop();
         this.onError?.(fatal);
-      }
+      };
+      if (fatal !== NO_SPEECH_SERVICE || !canRecord) return fail();
+      // The browser can't reach its speech service (Brave blocks it, as do some networks): use Whisper if the server has it.
+      rec.onend = null;
+      whisperAvailable().then((ok) => {
+        if (!this._active || this._rec !== rec) return;
+        if (!ok) return fail();
+        useWhisper = true;
+        this._open();
+      });
     };
 
     rec.onend = () => {

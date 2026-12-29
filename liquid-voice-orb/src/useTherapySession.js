@@ -114,7 +114,7 @@ export function useTherapySession(engine, settings, { onRemindersChanged } = {})
 
   /** The words of a spoken turn: Whisper's when it's available, else what the browser heard. */
   const transcribe = (heard) => {
-    if (FIXED_MODE) return Promise.resolve(heard);
+    if (FIXED_MODE || listenerRef.current.usingWhisper) return Promise.resolve(heard);
     const lastAI = [...historyRef.current].reverse().find((t) => t.role === 'assistant');
     const lang = settingsRef.current.speechLang || navigator.language || '';
     return whisperText(recorderRef.current, heard, { lang, prompt: lastAI?.text || '' });
@@ -387,6 +387,7 @@ export function useTherapySession(engine, settings, { onRemindersChanged } = {})
   };
   if (!listenerRef.current) {
     listenerRef.current = new TurnListener({
+      mic: () => ({ ctx: engine.ensure(), stream: engine.micStream }),
       onInterim: showInterim,
       onWaiting: setWaiting,
       onTurn: (text) => handlers.current.onTurn(text),

@@ -1,0 +1,8 @@
+# Cloudflare Pages. Deploy: npm run build && npx wrangler pages deploy
+name = "buddy-voice-companion"
+pages_build_output_dir = "dist"
+compatibility_date = "2026-10-01"
+
+[vars]
+# The FastAPI server (../server) on Render. Its API keys live in Render, not here.
+BACKEND_URL = "https://buddy-voice-api.onrender.com"
