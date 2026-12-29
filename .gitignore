@@ -9,3 +9,4 @@ server/memory.db
 .pytest_cache/
 test-results/
 playwright-report/
+.wrangler/
